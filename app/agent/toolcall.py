@@ -1,250 +1,306 @@
-import asyncio
+
+
 import json
-from typing import Any, List, Optional, Union
+import asyncio
+from typing import Dict, List, Optional, Any, Union
 
-from pydantic import Field
-
-from app.agent.react import ReActAgent
-from app.exceptions import TokenLimitExceeded
+from app.agent.base import BaseAgent
+from app.config import config
 from app.logger import logger
-from app.prompt.toolcall import NEXT_STEP_PROMPT, SYSTEM_PROMPT
-from app.schema import TOOL_CHOICE_TYPE, AgentState, Message, ToolCall, ToolChoice
-from app.tool import CreateChatCompletion, Terminate, ToolCollection
+from app.schema import Message, ToolChoice
+from app.tool import ToolCollection
 
-
-TOOL_CALL_REQUIRED = "Tool calls required but none provided"
-
-
-class ToolCallAgent(ReActAgent):
-    """Base agent class for handling tool/function calls with enhanced abstraction"""
-
-    name: str = "toolcall"
-    description: str = "an agent that can execute tool calls."
-
-    system_prompt: str = SYSTEM_PROMPT
-    next_step_prompt: str = NEXT_STEP_PROMPT
-
-    available_tools: ToolCollection = ToolCollection(
-        CreateChatCompletion(), Terminate()
-    )
-    tool_choices: TOOL_CHOICE_TYPE = ToolChoice.AUTO  # type: ignore
-    special_tool_names: List[str] = Field(default_factory=lambda: [Terminate().name])
-
-    tool_calls: List[ToolCall] = Field(default_factory=list)
-    _current_base64_image: Optional[str] = None
-
-    max_steps: int = 30
-    max_observe: Optional[Union[int, bool]] = None
-
+class ToolCallAgent(BaseAgent):
+    """
+    Agent that uses LLM to decide which tools to call.
+    
+    This class implements an agent that uses LLM to make decisions about
+    which tools to call, with enhanced logging and multi-LLM support.
+    """
+    
+    name: str = "ToolCallAgent"
+    description: str = "Agent that uses LLM to decide which tools to call"
+    system_prompt: str = "You are a helpful assistant."
+    next_step_prompt: str = "What should I do next?"
+    max_observe: int = 1000
+    max_steps: int = 10
+    available_tools: ToolCollection = None
+    special_tool_names: list[str] = []
+    
+    def __init__(self, *args, **kwargs):
+        """
+        Initialize the ToolCallAgent.
+        
+        Args:
+            *args: Variable length argument list
+            **kwargs: Arbitrary keyword arguments
+        """
+        super().__init__(*args, **kwargs)
+        self.special_tool_names = []  # Fixed: Initialized in __init__
+        
+        self.available_tools = ToolCollection()
+        # Initialize memory
+        self.memory = []
+        
+        # Initialize available tools if not already set
+        if self.available_tools is None:
+            self.available_tools = ToolCollection()
+            
+        # Log initialization with available tools
+        self.logging_system.log_agent_action(
+            action=f"ToolCallAgent initialized with {len(self.available_tools.tools)} tools",
+            details={"tools": [tool.name for tool in self.available_tools.tools]}
+        )
+    
+    async def run(self, prompt: str) -> Any:
+        """
+        Run the agent with the given prompt.
+        
+        This method implements the agent's execution flow, using LLM to make
+        decisions about which tools to call.
+        
+        Args:
+            prompt: The user prompt to process
+            
+        Returns:
+            The result of running the agent
+        """
+        # Log user input
+        self.logging_system.log_user_input(prompt)
+        
+        # Increment step counter
+        self.step_counter = self.logging_system.next_step()
+        
+        # Log agent action
+        await self.log_agent_action(f"Starting agent run with prompt: {prompt[:50]}...")
+        
+        # Initialize memory with system prompt and user prompt
+        self.memory = [
+            {"role": "system", "content": self.system_prompt},
+            {"role": "user", "content": prompt}
+        ]
+        
+        # Main agent loop
+        for step in range(self.max_steps):
+            # Increment step counter
+            self.step_counter = self.logging_system.next_step()
+            
+            # Log step start
+            await self.log_agent_action(f"Starting step {step+1}/{self.max_steps}")
+            
+            # Think and decide next action
+            success = await self.think()
+            
+            # Check if thinking was successful
+            if not success:
+                await self.log_agent_action(
+                    action="Thinking failed, ending agent run",
+                    details={"step": step+1, "max_steps": self.max_steps}
+                )
+                break
+                
+            # Check if we've reached a terminal state
+            if self._check_terminal_state():
+                await self.log_agent_action(
+                    action="Reached terminal state, ending agent run",
+                    details={"step": step+1, "max_steps": self.max_steps}
+                )
+                break
+                
+            # Log step completion
+            await self.log_agent_action(f"Completed step {step+1}/{self.max_steps}")
+            
+        # Log run completion
+        await self.log_agent_action("Agent run completed")
+        
+        # Return the final memory state
+        return self.memory
+    
     async def think(self) -> bool:
-        """Process current state and decide next actions using tools"""
-        if self.next_step_prompt:
-            user_msg = Message.user_message(self.next_step_prompt)
-            self.messages += [user_msg]
-
+        """
+        Process current state and decide next actions.
+        
+        This method implements the agent's thinking process, using LLM to
+        generate the next action.
+        
+        Returns:
+            Boolean indicating whether thinking was successful
+        """
+        # Log thinking start
+        await self.log_agent_action("Thinking about next action")
+        
         try:
-            # Get response with tool options
-            response = await self.llm.ask_tool(
-                messages=self.messages,
-                system_msgs=(
-                    [Message.system_message(self.system_prompt)]
-                    if self.system_prompt
-                    else None
-                ),
-                tools=self.available_tools.to_params(),
-                tool_choice=self.tool_choices,
+            # Get completion from LLM
+            completion = await self.get_completion(
+                self.memory,
+                tools=self.available_tools.to_openai_tools(),
+                tool_choice="auto"
             )
-        except ValueError:
-            raise
+            
+            # Process completion
+            message = completion.choices[0].message
+            
+            # Add message to memory
+            self.memory.append(message.model_dump())
+            
+            # Log LLM response
+            await self.log_llm_interaction(
+                prompt=json.dumps(self.memory[-2]),
+                response=json.dumps(message.model_dump()),
+                model=completion.model,
+                config_name="default"  # This could be enhanced to track which config was used
+            )
+            
+            # Process tool calls if any
+            if message.tool_calls:
+                await self.process_tool_calls(message.tool_calls)
+                
+            return True
         except Exception as e:
-            # Check if this is a RetryError containing TokenLimitExceeded
-            if hasattr(e, "__cause__") and isinstance(e.__cause__, TokenLimitExceeded):
-                token_limit_error = e.__cause__
-                logger.error(
-                    f"🚨 Token limit error (from RetryError): {token_limit_error}"
-                )
-                self.memory.add_message(
-                    Message.assistant_message(
-                        f"Maximum token limit reached, cannot continue execution: {str(token_limit_error)}"
-                    )
-                )
-                self.state = AgentState.FINISHED
-                return False
-            raise
-
-        self.tool_calls = tool_calls = (
-            response.tool_calls if response and response.tool_calls else []
-        )
-        content = response.content if response and response.content else ""
-
-        # Log response info
-        logger.info(f"✨ {self.name}'s thoughts: {content}")
-        logger.info(
-            f"🛠️ {self.name} selected {len(tool_calls) if tool_calls else 0} tools to use"
-        )
-        if tool_calls:
-            logger.info(
-                f"🧰 Tools being prepared: {[call.function.name for call in tool_calls]}"
-            )
-            logger.info(f"🔧 Tool arguments: {tool_calls[0].function.arguments}")
-
-        try:
-            if response is None:
-                raise RuntimeError("No response received from the LLM")
-
-            # Handle different tool_choices modes
-            if self.tool_choices == ToolChoice.NONE:
-                if tool_calls:
-                    logger.warning(
-                        f"🤔 Hmm, {self.name} tried to use tools when they weren't available!"
-                    )
-                if content:
-                    self.memory.add_message(Message.assistant_message(content))
-                    return True
-                return False
-
-            # Create and add assistant message
-            assistant_msg = (
-                Message.from_tool_calls(content=content, tool_calls=self.tool_calls)
-                if self.tool_calls
-                else Message.assistant_message(content)
-            )
-            self.memory.add_message(assistant_msg)
-
-            if self.tool_choices == ToolChoice.REQUIRED and not self.tool_calls:
-                return True  # Will be handled in act()
-
-            # For 'auto' mode, continue with content if no commands but content exists
-            if self.tool_choices == ToolChoice.AUTO and not self.tool_calls:
-                return bool(content)
-
-            return bool(self.tool_calls)
-        except Exception as e:
-            logger.error(f"🚨 Oops! The {self.name}'s thinking process hit a snag: {e}")
-            self.memory.add_message(
-                Message.assistant_message(
-                    f"Error encountered while processing: {str(e)}"
-                )
+            # Log error
+            self.logging_system.log(
+                message=f"Error during thinking: {str(e)}",
+                category="AGENT",
+                level="ERROR",
+                step=self.step_counter,
+                details={"error": str(e)}
             )
             return False
-
-    async def act(self) -> str:
-        """Execute tool calls and handle their results"""
-        if not self.tool_calls:
-            if self.tool_choices == ToolChoice.REQUIRED:
-                raise ValueError(TOOL_CALL_REQUIRED)
-
-            # Return last message content if no tool calls
-            return self.messages[-1].content or "No content or commands to execute"
-
-        results = []
-        for command in self.tool_calls:
-            # Reset base64_image for each tool call
-            self._current_base64_image = None
-
-            result = await self.execute_tool(command)
-
-            if self.max_observe:
-                result = result[: self.max_observe]
-
-            logger.info(
-                f"🎯 Tool '{command.function.name}' completed its mission! Result: {result}"
+    
+    async def get_completion(self, messages, **kwargs):
+        """
+        Get completion from LLM with appropriate model selection.
+        
+        This method selects the appropriate LLM model based on the task
+        requirements and gets a completion from it.
+        
+        Args:
+            messages: The messages to send to the LLM
+            **kwargs: Additional arguments for the LLM
+            
+        Returns:
+            The completion from the LLM
+        """
+        # Determine if this request requires specific capabilities
+        required_capabilities = []
+        
+        # Check for vision capabilities needed
+        for message in messages:
+            if isinstance(message.get("content"), list):
+                for content_item in message["content"]:
+                    if isinstance(content_item, dict) and "image_url" in content_item:
+                        required_capabilities.append("vision")
+                        break
+        
+        # Get appropriate LLM for the task
+        llm = self.llm_manager.get_best_llm_for_task(
+            task_description=self.description,
+            required_capabilities=required_capabilities
+        )
+        
+        # Log model selection
+        await self.log_agent_action(
+            action=f"Selected LLM model: {llm.model}",
+            details={"required_capabilities": required_capabilities}
+        )
+        
+        # Get completion using the selected LLM
+        return await llm.get_chat_completion(messages, **kwargs)
+    
+    async def process_tool_calls(self, tool_calls):
+        """
+        Process tool calls from LLM response.
+        
+        This method executes the tool calls and adds the results to memory.
+        
+        Args:
+            tool_calls: The tool calls to process
+        """
+        for tool_call in tool_calls:
+            # Log tool call
+            await self.log_agent_action(
+                action=f"Processing tool call: {tool_call.function.name}",
+                details={"arguments": tool_call.function.arguments}
             )
-
-            # Add tool response to memory
-            tool_msg = Message.tool_message(
-                content=result,
-                tool_call_id=command.id,
-                name=command.function.name,
-                base64_image=self._current_base64_image,
-            )
-            self.memory.add_message(tool_msg)
-            results.append(result)
-
-        return "\n\n".join(results)
-
-    async def execute_tool(self, command: ToolCall) -> str:
-        """Execute a single tool call with robust error handling"""
-        if not command or not command.function or not command.function.name:
-            return "Error: Invalid command format"
-
-        name = command.function.name
-        if name not in self.available_tools.tool_map:
-            return f"Error: Unknown tool '{name}'"
-
-        try:
-            # Parse arguments
-            args = json.loads(command.function.arguments or "{}")
-
-            # Execute the tool
-            logger.info(f"🔧 Activating tool: '{name}'...")
-            result = await self.available_tools.execute(name=name, tool_input=args)
-
-            # Handle special tools
-            await self._handle_special_tool(name=name, result=result)
-
-            # Check if result is a ToolResult with base64_image
-            if hasattr(result, "base64_image") and result.base64_image:
-                # Store the base64_image for later use in tool_message
-                self._current_base64_image = result.base64_image
-
-            # Format result for display (standard case)
-            observation = (
-                f"Observed output of cmd `{name}` executed:\n{str(result)}"
-                if result
-                else f"Cmd `{name}` completed with no output"
-            )
-
-            return observation
-        except json.JSONDecodeError:
-            error_msg = f"Error parsing arguments for {name}: Invalid JSON format"
-            logger.error(
-                f"📝 Oops! The arguments for '{name}' don't make sense - invalid JSON, arguments:{command.function.arguments}"
-            )
-            return f"Error: {error_msg}"
-        except Exception as e:
-            error_msg = f"⚠️ Tool '{name}' encountered a problem: {str(e)}"
-            logger.exception(error_msg)
-            return f"Error: {error_msg}"
-
-    async def _handle_special_tool(self, name: str, result: Any, **kwargs):
-        """Handle special tool execution and state changes"""
-        if not self._is_special_tool(name):
-            return
-
-        if self._should_finish_execution(name=name, result=result, **kwargs):
-            # Set agent state to finished
-            logger.info(f"🏁 Special tool '{name}' has completed the task!")
-            self.state = AgentState.FINISHED
-
-    @staticmethod
-    def _should_finish_execution(**kwargs) -> bool:
-        """Determine if tool execution should finish the agent"""
-        return True
-
-    def _is_special_tool(self, name: str) -> bool:
-        """Check if tool name is in special tools list"""
-        return name.lower() in [n.lower() for n in self.special_tool_names]
-
-    async def cleanup(self):
-        """Clean up resources used by the agent's tools."""
-        logger.info(f"🧹 Cleaning up resources for agent '{self.name}'...")
-        for tool_name, tool_instance in self.available_tools.tool_map.items():
-            if hasattr(tool_instance, "cleanup") and asyncio.iscoroutinefunction(
-                tool_instance.cleanup
-            ):
-                try:
-                    logger.debug(f"🧼 Cleaning up tool: {tool_name}")
-                    await tool_instance.cleanup()
-                except Exception as e:
-                    logger.error(
-                        f"🚨 Error cleaning up tool '{tool_name}': {e}", exc_info=True
-                    )
-        logger.info(f"✨ Cleanup complete for agent '{self.name}'.")
-
-    async def run(self, request: Optional[str] = None) -> str:
-        """Run the agent with cleanup when done."""
-        try:
-            return await super().run(request)
-        finally:
-            await self.cleanup()
+            
+            try:
+                # Parse arguments
+                arguments = json.loads(tool_call.function.arguments)
+                
+                # Execute tool
+                result = await self.execute_tool_call(tool_call)
+                
+                # Log tool execution result
+                await self.log_tool_usage(
+                    tool_name=tool_call.function.name,
+                    inputs=arguments,
+                    outputs=result
+                )
+                
+                # Add result to memory
+                self.memory.append({
+                    "role": "tool",
+                    "tool_call_id": tool_call.id,
+                    "content": str(result)[:self.max_observe],
+                })
+                
+            except Exception as e:
+                # Log error
+                self.logging_system.log(
+                    message=f"Error executing tool {tool_call.function.name}: {str(e)}",
+                    category="TOOL",
+                    level="ERROR",
+                    step=self.step_counter,
+                    details={
+                        "tool_name": tool_call.function.name,
+                        "arguments": tool_call.function.arguments,
+                        "error": str(e)
+                    }
+                )
+                
+                # Add error to memory
+                self.memory.append({
+                    "role": "tool",
+                    "tool_call_id": tool_call.id,
+                    "content": f"Error: {str(e)}",
+                })
+    
+    async def execute_tool_call(self, tool_call):
+        """
+        Execute a tool call.
+        
+        Args:
+            tool_call: The tool call to execute
+            
+        Returns:
+            The result of the tool execution
+        """
+        tool_name = tool_call.function.name
+        tool_args = json.loads(tool_call.function.arguments)
+        
+        # Log tool execution start
+        await self.log_agent_action(
+            action=f"Executing tool: {tool_name}",
+            details={"arguments": tool_args}
+        )
+        
+        # Execute tool
+        result = await self.available_tools.execute(tool_name, **tool_args)
+        
+        return result
+    
+    def _check_terminal_state(self):
+        """
+        Check if the agent has reached a terminal state.
+        
+        Returns:
+            Boolean indicating whether a terminal state has been reached
+        """
+        # Check if any special tools have been called
+        for message in self.memory:
+            if message.get("role") == "assistant" and message.get("tool_calls"):
+                for tool_call in message.get("tool_calls"):
+                    if tool_call.get("function", {}).get("name") in getattr(self, "special_tool_names", []):
+                        return True
+        
+        return False

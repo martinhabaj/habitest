@@ -1,0 +1,35 @@
+version: '3.8'
+
+services:
+  openmanus:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    volumes:
+      - ./config:/app/config
+      - ./workspace:/app/workspace
+      - ./logs:/app/logs
+    environment:
+      - OPENMANUS_LOG_DIR=/app/logs
+    ports:
+      - "8000:8000"  # For web interface if implemented
+    restart: unless-stopped
+    
+  # Optional Ollama service for local LLM support
+  #ollama:
+  #  image: ollama/ollama:latest
+  #  volumes:
+  #    - ollama_data:/root/.ollama
+  #  ports:
+  #    - "11434:11434"
+  #  restart: unless-stopped
+  #  deploy:
+  #    resources:
+  #      reservations:
+  #        devices:
+  #          - driver: nvidia
+  #            count: all
+  #            capabilities: [gpu]
+  #
+volumes:
+  ollama_data:

@@ -1,10 +1,12 @@
+
 """Collection classes for managing multiple tools."""
 from typing import Any, Dict, List
 
 from app.exceptions import ToolError
 from app.logger import logger
 from app.tool.base import BaseTool, ToolFailure, ToolResult
-
+from app.tool.wikipedia_search import WikipediaSearchTool
+from app.tool.summarize_text import SummarizeTextTool
 
 class ToolCollection:
     """A collection of defined tools."""
@@ -15,6 +17,13 @@ class ToolCollection:
     def __init__(self, *tools: BaseTool):
         self.tools = tools
         self.tool_map = {tool.name: tool for tool in tools}
+        self._ensure_required_tools()
+
+    def _ensure_required_tools(self):
+        for tool_cls in [WikipediaSearchTool, SummarizeTextTool]:
+            tool = tool_cls()
+            if tool.name not in self.tool_map:
+                self.add_tool(tool)
 
     def __iter__(self):
         return iter(self.tools)
@@ -22,9 +31,11 @@ class ToolCollection:
     def to_params(self) -> List[Dict[str, Any]]:
         return [tool.to_param() for tool in self.tools]
 
-    async def execute(
-        self, *, name: str, tool_input: Dict[str, Any] = None
-    ) -> ToolResult:
+    def to_openai_tools(self) -> List[Dict[str, Any]]:
+        """Returns the tools in a format compatible with OpenAI tool specifications."""
+        return [tool.to_openai_spec() for tool in self.tools if hasattr(tool, "to_openai_spec")]
+
+    async def execute(self, *, name: str, tool_input: Dict[str, Any] = None) -> ToolResult:
         tool = self.tool_map.get(name)
         if not tool:
             return ToolFailure(error=f"Tool {name} is invalid")

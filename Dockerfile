@@ -1,13 +1,33 @@
 FROM python:3.12-slim
 
-WORKDIR /app/OpenManus
+WORKDIR /app
 
-RUN apt-get update && apt-get install -y --no-install-recommends git curl \
-    && rm -rf /var/lib/apt/lists/* \
-    && (command -v uv >/dev/null 2>&1 || pip install --no-cache-dir uv)
+# Install system dependencies
+RUN apt-get update && apt-get install -y \
+    build-essential \
+    curl \
+    software-properties-common \
+    git \
+    && rm -rf /var/lib/apt/lists/*
 
+# Copy requirements file
+COPY requirements.txt .
+
+# Install Python dependencies
+RUN pip install --no-cache-dir -r requirements.txt
+
+# Copy application code
 COPY . .
 
-RUN uv pip install --system -r requirements.txt
+# Create necessary directories
+RUN mkdir -p /app/logs /app/workspace
 
-CMD ["bash"]
+# Set environment variables
+ENV PYTHONPATH=/app
+ENV OPENMANUS_LOG_DIR=/app/logs
+
+# Expose port for potential web interface
+EXPOSE 8000
+
+# Run the application
+CMD ["python", "main.py"]
